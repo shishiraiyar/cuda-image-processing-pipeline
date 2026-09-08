@@ -6,6 +6,7 @@
 
 #include "gaussianBlur.cu"
 #include "grayscale.cu"
+#include "edgeDetection.cu"
 
 int main(int argc, char **argv) {
     if (argc < 2) {
@@ -47,19 +48,24 @@ int main(int argc, char **argv) {
 
     gaussianBlur<<<blocks, threadsPerBlock>>>(d_gray, d_blur, w, h);
 
+    unsigned char *d_edge;
+    cudaMalloc(&d_edge, outputSize);
 
-    unsigned char *h_blur = (unsigned char *)malloc(outputSize);
-    cudaMemcpy(h_blur, d_blur, outputSize, cudaMemcpyDeviceToHost);
+    edgeDetection<<<blocks, threadsPerBlock>>>(d_blur, d_edge, w, h);
 
-    stbi_write_bmp(outPath, w, h, 1, h_blur);
+    unsigned char *h_edge = (unsigned char *)malloc(outputSize);
+    cudaMemcpy(h_edge, d_edge, outputSize, cudaMemcpyDeviceToHost);
+
+    stbi_write_bmp(outPath, w, h, 1, h_edge);
     printf("Wrote %s\n", outPath);
 
     stbi_image_free(h_img);
-    free(h_blur);
+    free(h_edge);
 
     cudaFree(d_img);
     cudaFree(d_gray);
     cudaFree(d_blur);
+    cudaFree(d_edge);
 
     return 0;
 }
