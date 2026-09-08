@@ -1,7 +1,3 @@
-#include "stb_image.h"
-#include "stb_image_write.h"
-#include <cstdio>
-
 __global__ void gaussianBlur(unsigned char *input, unsigned char *output, int w, int h) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -10,6 +6,7 @@ __global__ void gaussianBlur(unsigned char *input, unsigned char *output, int w,
 
     if (row == 0 || row == h - 1 || col == 0 || col == w - 1) {
         output[row * w + col] = input[row * w + col];
+        return;
     }
     const float kernel[3][3] = {{0.0625, 0.125, 0.0625}, 
                                 {0.125, 0.25, 0.125}, 
