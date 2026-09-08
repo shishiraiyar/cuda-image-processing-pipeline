@@ -12,12 +12,11 @@ __global__ void rgbToGrayscale(unsigned char *input, unsigned char *output, int 
     int row = blockIdx.y * blockDim.y + threadIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
 
-    int inputRow = 3 * row;
-    int inputCol = 3 * col;
+    if (row >= h || col >= w) return;
 
-    unsigned char r = input[inputRow * w + inputCol];
-    unsigned char g = input[inputRow * w + inputCol + 1];
-    unsigned char b = input[inputRow * w + inputCol + 2];
+    unsigned char r = input[(row * w + col) * 3];
+    unsigned char g = input[(row * w + col) * 3 + 1];
+    unsigned char b = input[(row * w + col) * 3 + 2];
 
     unsigned char gray = (unsigned char) (grayFracR * r + grayFracG * g + grayFracB * b);
 
@@ -65,7 +64,7 @@ int main(int argc, char **argv) {
     stbi_write_bmp(outPath, w, h, 1, h_gray);
     printf("Wrote %s\n", outPath);
 
-    free(h_img);
+    stbi_image_free(h_img);
     free(h_gray);
 
     cudaFree(d_img);
