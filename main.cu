@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <string>
 
 #include "kernels.cuh"
 
@@ -33,13 +34,23 @@ struct DeviceBuffer {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
+    if (argc < 2 || argc > 3) {
         printf("Usage: %s <input.bmp> [output.bmp]\n", argv[0]);
+        printf("Saves an RGB overlay and a sibling *_mask.bmp.\n");
         return 1;
     }
 
     const char *inPath  = argv[1];
     const char *outPath = (argc >= 3) ? argv[2] : "output.bmp";
+
+    std::string maskPath = outPath;
+    size_t extension = maskPath.find_last_of('.');
+    size_t separator = maskPath.find_last_of("\\/");
+    if (extension != std::string::npos &&
+        (separator == std::string::npos || extension > separator)) {
+        maskPath.resize(extension);
+    }
+    maskPath += "_mask.bmp";
 
     int w, h, ch;
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> h_img(
@@ -95,23 +106,51 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::unique_ptr<unsigned char, decltype(&std::free)> h_edge(
+    DeviceBuffer d_mask, d_overlay;
+    if (!checkCuda(cudaMalloc(&d_mask.data, outputSize), "cudaMalloc(d_mask)") ||
+        !checkCuda(cudaMalloc(&d_overlay.data, inputSize), "cudaMalloc(d_overlay)")) {
+        return 1;
+    }
+
+    thresholdAndOverlay<<<blocks, threadsPerBlock>>>(d_img.data, d_edge.data,
+                                                    d_mask.data, d_overlay.data,
+                                                    w, h);
+    if (!checkCuda(cudaGetLastError(), "thresholdAndOverlay launch")) {
+        return 1;
+    }
+
+    std::unique_ptr<unsigned char, decltype(&std::free)> h_mask(
         static_cast<unsigned char *>(std::malloc(outputSize)), std::free);
-    if (!h_edge) {
-        fprintf(stderr, "failed to allocate %zu bytes for the output image\n", outputSize);
+    if (!h_mask) {
+        fprintf(stderr, "failed to allocate %zu bytes for the mask\n", outputSize);
         return 1;
     }
 
-    if (!checkCuda(cudaMemcpy(h_edge.get(), d_edge.data, outputSize, cudaMemcpyDeviceToHost),
-                   "cudaMemcpy(device to host)")) {
+    std::unique_ptr<unsigned char, decltype(&std::free)> h_overlay(
+        static_cast<unsigned char *>(std::malloc(inputSize)), std::free);
+    if (!h_overlay) {
+        fprintf(stderr, "failed to allocate %zu bytes for the overlay\n", inputSize);
         return 1;
     }
 
-    if (!stbi_write_bmp(outPath, w, h, 1, h_edge.get())) {
+    if (!checkCuda(cudaMemcpy(h_mask.get(), d_mask.data, outputSize, cudaMemcpyDeviceToHost),
+                   "cudaMemcpy(mask to host)") ||
+        !checkCuda(cudaMemcpy(h_overlay.get(), d_overlay.data, inputSize, cudaMemcpyDeviceToHost),
+                   "cudaMemcpy(overlay to host)")) {
+        return 1;
+    }
+
+    if (!stbi_write_bmp(outPath, w, h, 3, h_overlay.get())) {
         fprintf(stderr, "write failed: %s\n", outPath);
         return 1;
     }
     printf("Wrote %s\n", outPath);
+
+    if (!stbi_write_bmp(maskPath.c_str(), w, h, 1, h_mask.get())) {
+        fprintf(stderr, "write failed: %s\n", maskPath.c_str());
+        return 1;
+    }
+    printf("Wrote %s\n", maskPath.c_str());
 
     return 0;
 }

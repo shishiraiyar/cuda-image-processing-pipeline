@@ -6,17 +6,21 @@ __global__ void gaussianBlur(unsigned char *input, unsigned char *output, int w,
 
     if (row >= h || col >= w) return;
 
-    if (row == 0 || row == h - 1 || col == 0 || col == w - 1) {
-        output[row * w + col] = input[row * w + col];
-        return;
-    }
     const float kernel[3][3] = {{0.0625, 0.125, 0.0625}, 
                                 {0.125, 0.25, 0.125}, 
                                 {0.0625, 0.125, 0.0625}};
     float val = 0;
     for (int i = 0; i < 3; i++) {
+        int inputRow = row - 1 + i;
+        if (inputRow < 0) inputRow = 0;
+        if (inputRow >= h) inputRow = h - 1;
+
         for (int j = 0; j < 3; j++)  {
-            val += (float)(input[(row - 1 + i) * w + (col - 1 + j)]) * kernel[i][j];
+            int inputCol = col - 1 + j;
+            if (inputCol < 0) inputCol = 0;
+            if (inputCol >= w) inputCol = w - 1;
+
+            val += (float)(input[inputRow * w + inputCol]) * kernel[i][j];
         }
     }
     if (val > 255) val = 255;
