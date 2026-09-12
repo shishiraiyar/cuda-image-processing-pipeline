@@ -1,3 +1,6 @@
+#include "kernels.cuh"
+#include <cmath>
+
 __global__ void edgeDetection(unsigned char *input, unsigned char *output, int w, int h) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;

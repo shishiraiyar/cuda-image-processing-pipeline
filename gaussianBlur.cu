@@ -1,3 +1,5 @@
+#include "kernels.cuh"
+
 __global__ void gaussianBlur(unsigned char *input, unsigned char *output, int w, int h) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;

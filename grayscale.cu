@@ -1,6 +1,8 @@
-const float grayFracR = 0.21;
-const float grayFracG = 0.71;
-const float grayFracB = 1 - grayFracR - grayFracG;
+#include "kernels.cuh"
+
+constexpr float grayFracR = 0.21;
+constexpr float grayFracG = 0.71;
+constexpr float grayFracB = 1 - grayFracR - grayFracG;
 
 __global__ void rgbToGrayscale(unsigned char *input, unsigned char *output, int w, int h) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;

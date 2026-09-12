@@ -4,9 +4,7 @@
 #include "stb_image_write.h"
 #include <cstdio>
 
-#include "gaussianBlur.cu"
-#include "grayscale.cu"
-#include "edgeDetection.cu"
+#include "kernels.cuh"
 
 int main(int argc, char **argv) {
     if (argc < 2) {
