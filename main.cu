@@ -9,6 +9,8 @@
 
 namespace fs = std::filesystem;
 
+const int slotCount = 4;
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         printf("Usage: %s <input_folder> <output_folder>\n", argv[0]);
@@ -37,17 +39,51 @@ int main(int argc, char **argv) {
         fs::create_directories(outputFolder);
 
         size_t processed = 0, skipped = 0;
+        size_t maxPixels = 0;
+        std::vector<fs::path> validImages;
         for (const fs::path &image : images) {
+            size_t pixels = 0;
+            if (!inspectImage(image.string(), pixels)) {
+                ++skipped;
+                continue;
+            }
+            validImages.push_back(image);
+            if (pixels > maxPixels) maxPixels = pixels;
+        }
+        if (validImages.empty()) {
+            printf("Processed 0 image(s), skipped %zu invalid image(s).\n", skipped);
+            return 1;
+        }
+
+        FrameSlot slots[slotCount];
+        for (FrameSlot &slot : slots) {
+            if (!initializeSlot(slot, maxPixels)) return 1;
+        }
+
+        int nextSlot = 0;
+        for (const fs::path &image : validImages) {
+            FrameSlot &slot = slots[nextSlot];
+            if (slot.pending) {
+                if (!finishImage(slot)) return 1;
+                ++processed;
+            }
+
             std::string name = image.stem().string();
             fs::path overlay = outputFolder / (name + "_overlay.bmp");
             fs::path mask = outputFolder / (name + "_mask.bmp");
-            ImageResult result = processImage(image.string(), overlay.string(), mask.string());
+            ImageResult result = submitImage(slot, image.string(), overlay.string(), mask.string());
             if (result == ProcessingFailed) return 1;
             if (result == InvalidImage) {
                 ++skipped;
-            } else {
-                ++processed;
+                continue;
             }
+            nextSlot = (nextSlot + 1) % slotCount;
+        }
+        for (int i = 0; i < slotCount; ++i) {
+            FrameSlot &slot = slots[(nextSlot + i) % slotCount];
+            if (!slot.pending) continue;
+            if (!finishImage(slot)) return 1;
+            ++processed;
         }
         printf("Processed %zu image(s), skipped %zu invalid image(s).\n", processed, skipped);
         return skipped == 0 ? 0 : 1;

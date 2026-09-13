@@ -3,7 +3,8 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -21,21 +22,77 @@ bool checkCuda(cudaError_t error, const char *operation) {
     return false;
 }
 
-struct DeviceBuffer {
+bool imagePixelCount(int width, int height, size_t &pixels) {
+    if (width <= 0 || height <= 0) return false;
 
-    unsigned char *data = nullptr;
-
-    ~DeviceBuffer() {
-        if (data) {
-            checkCuda(cudaFree(data), "cudaFree");
-        }
-    }
-};
+    size_t maxSize = std::numeric_limits<size_t>::max();
+    if (static_cast<size_t>(width) > maxSize / static_cast<size_t>(height)) return false;
+    pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
+    return pixels <= maxSize / 3;
+}
 
 }
 
-ImageResult processImage(const std::string &inPath, const std::string &outPath,
-                         const std::string &maskPath) {
+DeviceBuffer::~DeviceBuffer() {
+    if (data) checkCuda(cudaFree(data), "cudaFree");
+}
+
+PinnedBuffer::~PinnedBuffer() {
+    if (data) checkCuda(cudaFreeHost(data), "cudaFreeHost");
+}
+
+FrameSlot::~FrameSlot() {
+    // Submission may fail before the completion event is recorded.
+    if (stream) checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(cleanup)");
+    if (complete) checkCuda(cudaEventDestroy(complete), "cudaEventDestroy");
+    if (stream) checkCuda(cudaStreamDestroy(stream), "cudaStreamDestroy");
+}
+
+bool inspectImage(const std::string &path, size_t &pixelCount) {
+    int w, h, ch;
+    if (!stbi_info(path.c_str(), &w, &h, &ch)) {
+        fprintf(stderr, "header read failed: %s (%s)\n", path.c_str(), stbi_failure_reason());
+        return false;
+    }
+    // BMP headers use a negative height for top-down images.
+    if (h < 0 && h != std::numeric_limits<int>::min()) h = -h;
+    if (!imagePixelCount(w, h, pixelCount)) {
+        fprintf(stderr, "invalid or unsupported image dimensions: %s (%dx%d)\n", path.c_str(), w, h);
+        return false;
+    }
+    return true;
+}
+
+bool initializeSlot(FrameSlot &slot, size_t maxPixels) {
+    if (slot.stream || maxPixels == 0 || maxPixels > std::numeric_limits<size_t>::max() / 3) {
+        fprintf(stderr, "cannot initialize slot: already initialized or invalid capacity\n");
+        return false;
+    }
+    size_t rgbSize = maxPixels * 3;
+    if (!checkCuda(cudaStreamCreateWithFlags(&slot.stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags") ||
+        !checkCuda(cudaEventCreateWithFlags(&slot.complete, cudaEventDisableTiming), "cudaEventCreateWithFlags") ||
+        !checkCuda(cudaMalloc(&slot.d_img.data, rgbSize), "cudaMalloc(d_img)") ||
+        !checkCuda(cudaMalloc(&slot.d_gray.data, maxPixels), "cudaMalloc(d_gray)") ||
+        !checkCuda(cudaMalloc(&slot.d_blur.data, maxPixels), "cudaMalloc(d_blur)") ||
+        !checkCuda(cudaMalloc(&slot.d_edge.data, maxPixels), "cudaMalloc(d_edge)") ||
+        !checkCuda(cudaMalloc(&slot.d_mask.data, maxPixels), "cudaMalloc(d_mask)") ||
+        !checkCuda(cudaMalloc(&slot.d_overlay.data, rgbSize), "cudaMalloc(d_overlay)") ||
+        !checkCuda(cudaMallocHost(&slot.h_img.data, rgbSize), "cudaMallocHost(h_img)") ||
+        !checkCuda(cudaMallocHost(&slot.h_mask.data, maxPixels), "cudaMallocHost(h_mask)") ||
+        !checkCuda(cudaMallocHost(&slot.h_overlay.data, rgbSize), "cudaMallocHost(h_overlay)")) {
+        return false;
+    }
+    slot.capacityPixels = maxPixels;
+    return true;
+}
+
+ImageResult submitImage(FrameSlot &slot, const std::string &inPath,
+                        const std::string &outPath, const std::string &maskPath) {
+    if (slot.pending || slot.capacityPixels == 0) {
+        fprintf(stderr, "slot is not ready to submit: %s\n", inPath.c_str());
+        return ProcessingFailed;
+    }
+
     int w, h, ch;
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> h_img(
         stbi_load(inPath.c_str(), &w, &h, &ch, 3), stbi_image_free);  // force 3 channels
@@ -43,19 +100,26 @@ ImageResult processImage(const std::string &inPath, const std::string &outPath,
         fprintf(stderr, "load failed: %s (%s)\n", inPath.c_str(), stbi_failure_reason());
         return InvalidImage;
     }
+    size_t pixels;
+    if (!imagePixelCount(w, h, pixels) || pixels > slot.capacityPixels) {
+        fprintf(stderr, "image exceeds the preallocated slot capacity: %s (%dx%d)\n", inPath.c_str(), w, h);
+        return InvalidImage;
+    }
     printf("Loaded %s: %dx%d, original channels=%d (buffer=3)\n", inPath.c_str(), w, h, ch);
 
-    size_t inputSize = h * w * 3 * sizeof(unsigned char);
-    size_t outputSize = h * w * sizeof(unsigned char);
+    slot.width = w;
+    slot.height = h;
+    slot.pixelCount = pixels;
+    slot.inputPath = inPath;
+    slot.overlayPath = outPath;
+    slot.maskPath = maskPath;
+    size_t inputSize = pixels * 3;
+    std::memcpy(slot.h_img.data, h_img.get(), inputSize);
+    h_img.reset();
 
-    DeviceBuffer d_img, d_gray;
-    if (!checkCuda(cudaMalloc(&d_img.data, inputSize), "cudaMalloc(d_img)") ||
-        !checkCuda(cudaMalloc(&d_gray.data, outputSize), "cudaMalloc(d_gray)")) {
-        return ProcessingFailed;
-    }
-
-    if (!checkCuda(cudaMemcpy(d_img.data, h_img.get(), inputSize, cudaMemcpyHostToDevice),
-                   "cudaMemcpy(host to device)")) {
+    if (!checkCuda(cudaMemcpyAsync(slot.d_img.data, slot.h_img.data, inputSize,
+                                  cudaMemcpyHostToDevice, slot.stream),
+                   "cudaMemcpyAsync(host to device)")) {
         return ProcessingFailed;
     }
 
@@ -64,77 +128,63 @@ ImageResult processImage(const std::string &inPath, const std::string &outPath,
     int blocksY = (h + threadsPerBlock.y - 1) / threadsPerBlock.y;
     dim3 blocks(blocksX, blocksY);
 
-    rgbToGrayscale<<<blocks, threadsPerBlock>>>(d_img.data, d_gray.data, w, h);
-    if (!checkCuda(cudaGetLastError(), "rgbToGrayscale launch") ||
-        !checkCuda(cudaDeviceSynchronize(), "rgbToGrayscale execution")) {
+    rgbToGrayscale<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_img.data, slot.d_gray.data, w, h);
+    if (!checkCuda(cudaGetLastError(), "rgbToGrayscale launch")) {
         return ProcessingFailed;
     }
 
-    DeviceBuffer d_blur;
-    if (!checkCuda(cudaMalloc(&d_blur.data, outputSize), "cudaMalloc(d_blur)")) {
-        return ProcessingFailed;
-    }
-
-    gaussianBlur<<<blocks, threadsPerBlock>>>(d_gray.data, d_blur.data, w, h);
+    gaussianBlur<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_gray.data, slot.d_blur.data, w, h);
     if (!checkCuda(cudaGetLastError(), "gaussianBlur launch")) {
         return ProcessingFailed;
     }
 
-    DeviceBuffer d_edge;
-    if (!checkCuda(cudaMalloc(&d_edge.data, outputSize), "cudaMalloc(d_edge)")) {
-        return ProcessingFailed;
-    }
-
-    edgeDetection<<<blocks, threadsPerBlock>>>(d_blur.data, d_edge.data, w, h);
+    edgeDetection<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_blur.data, slot.d_edge.data, w, h);
     if (!checkCuda(cudaGetLastError(), "edgeDetection launch")) {
         return ProcessingFailed;
     }
 
-    DeviceBuffer d_mask, d_overlay;
-    if (!checkCuda(cudaMalloc(&d_mask.data, outputSize), "cudaMalloc(d_mask)") ||
-        !checkCuda(cudaMalloc(&d_overlay.data, inputSize), "cudaMalloc(d_overlay)")) {
-        return ProcessingFailed;
-    }
-
-    thresholdAndOverlay<<<blocks, threadsPerBlock>>>(d_img.data, d_edge.data,
-                                                    d_mask.data, d_overlay.data,
-                                                    w, h);
+    thresholdAndOverlay<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_img.data, slot.d_edge.data,
+                                                                  slot.d_mask.data, slot.d_overlay.data,
+                                                                  w, h);
     if (!checkCuda(cudaGetLastError(), "thresholdAndOverlay launch")) {
         return ProcessingFailed;
     }
 
-    std::unique_ptr<unsigned char, decltype(&std::free)> h_mask(
-        static_cast<unsigned char *>(std::malloc(outputSize)), std::free);
-    if (!h_mask) {
-        fprintf(stderr, "failed to allocate %zu bytes for the mask\n", outputSize);
+    if (!checkCuda(cudaMemcpyAsync(slot.h_mask.data, slot.d_mask.data, pixels,
+                                  cudaMemcpyDeviceToHost, slot.stream),
+                   "cudaMemcpyAsync(mask to host)") ||
+        !checkCuda(cudaMemcpyAsync(slot.h_overlay.data, slot.d_overlay.data, inputSize,
+                                  cudaMemcpyDeviceToHost, slot.stream),
+                   "cudaMemcpyAsync(overlay to host)") ||
+        !checkCuda(cudaEventRecord(slot.complete, slot.stream), "cudaEventRecord")) {
         return ProcessingFailed;
     }
 
-    std::unique_ptr<unsigned char, decltype(&std::free)> h_overlay(
-        static_cast<unsigned char *>(std::malloc(inputSize)), std::free);
-    if (!h_overlay) {
-        fprintf(stderr, "failed to allocate %zu bytes for the overlay\n", inputSize);
-        return ProcessingFailed;
+    slot.pending = true;
+    return ImageSubmitted;
+}
+
+bool finishImage(FrameSlot &slot) {
+    if (!slot.pending) {
+        fprintf(stderr, "cannot finish an empty slot\n");
+        return false;
+    }
+    if (!checkCuda(cudaEventSynchronize(slot.complete), "cudaEventSynchronize")) {
+        fprintf(stderr, "GPU processing failed: %s\n", slot.inputPath.c_str());
+        return false;
     }
 
-    if (!checkCuda(cudaMemcpy(h_mask.get(), d_mask.data, outputSize, cudaMemcpyDeviceToHost),
-                   "cudaMemcpy(mask to host)") ||
-        !checkCuda(cudaMemcpy(h_overlay.get(), d_overlay.data, inputSize, cudaMemcpyDeviceToHost),
-                   "cudaMemcpy(overlay to host)")) {
-        return ProcessingFailed;
+    if (!stbi_write_bmp(slot.overlayPath.c_str(), slot.width, slot.height, 3, slot.h_overlay.data)) {
+        fprintf(stderr, "write failed: %s\n", slot.overlayPath.c_str());
+        return false;
     }
+    printf("Wrote %s\n", slot.overlayPath.c_str());
 
-    if (!stbi_write_bmp(outPath.c_str(), w, h, 3, h_overlay.get())) {
-        fprintf(stderr, "write failed: %s\n", outPath.c_str());
-        return ProcessingFailed;
+    if (!stbi_write_bmp(slot.maskPath.c_str(), slot.width, slot.height, 1, slot.h_mask.data)) {
+        fprintf(stderr, "write failed: %s\n", slot.maskPath.c_str());
+        return false;
     }
-    printf("Wrote %s\n", outPath.c_str());
-
-    if (!stbi_write_bmp(maskPath.c_str(), w, h, 1, h_mask.get())) {
-        fprintf(stderr, "write failed: %s\n", maskPath.c_str());
-        return ProcessingFailed;
-    }
-    printf("Wrote %s\n", maskPath.c_str());
-
-    return ImageProcessed;
+    printf("Wrote %s\n", slot.maskPath.c_str());
+    slot.pending = false;
+    return true;
 }
