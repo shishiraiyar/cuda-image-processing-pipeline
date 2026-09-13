@@ -25,6 +25,7 @@ struct FrameSlot {
     PinnedBuffer h_img, h_mask, h_overlay;
     cudaStream_t stream = nullptr;
     cudaEvent_t complete = nullptr;
+    cudaEvent_t kernelEvents[5] = {};
     size_t capacityPixels = 0;
     size_t pixelCount = 0;
     int width = 0, height = 0;

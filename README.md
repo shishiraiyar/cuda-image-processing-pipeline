@@ -19,7 +19,9 @@ Run with an input folder and an output folder:
 ```
 
 BMP files are submitted in sorted path order, without searching subfolders.
-Mixed resolutions and case-insensitive `.bmp` extensions are supported.
+Mixed resolutions up to 8192 x 8192 and case-insensitive `.bmp` extensions are supported.
+The limits are the `maxWidth` and `maxHeight` constants in `pipeline.cu`;
+images exceeding either limit are reported and skipped.
 Both folder paths are required. The output directory is created if needed.
 For example, `photo.bmp` produces `photo_overlay.bmp` and `photo_mask.bmp`.
 
@@ -48,3 +50,15 @@ Each slot reserves 10 bytes of GPU memory and 7 bytes of pinned CPU memory per
 pixel of the largest image. The CPU also holds one temporary decoded image at a time.
 Increasing the slot count increases memory use; it does not guarantee higher
 throughput. Actual overlap depends on the GPU, transfer hardware and CPU I/O.
+
+## Kernel timings
+
+Each successfully processed image prints the time in milliseconds for grayscale,
+Gaussian blur, edge detection, and threshold/overlay. Reusable CUDA events measure
+the four kernels in their slot's stream. Timings are read after the existing
+completion wait; there are no extra waits between kernels.
+
+Uploads, downloads, CPU loading/saving, and total batch time are not measured.
+The event intervals reflect execution in the concurrent pipeline, so GPU
+contention and scheduling can affect them; they are not isolated kernel benchmarks
+or GPU-utilization measurements.

@@ -4,7 +4,6 @@
 #include "stb_image_write.h"
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <string>
 
@@ -12,6 +11,9 @@
 #include "pipeline.cuh"
 
 namespace {
+
+const int maxWidth = 8192;
+const int maxHeight = 8192;
 
 bool checkCuda(cudaError_t error, const char *operation) {
     if (error == cudaSuccess) return true;
@@ -23,12 +25,10 @@ bool checkCuda(cudaError_t error, const char *operation) {
 }
 
 bool imagePixelCount(int width, int height, size_t &pixels) {
-    if (width <= 0 || height <= 0) return false;
+    if (width <= 0 || width > maxWidth || height <= 0 || height > maxHeight) return false;
 
-    size_t maxSize = std::numeric_limits<size_t>::max();
-    if (static_cast<size_t>(width) > maxSize / static_cast<size_t>(height)) return false;
-    pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-    return pixels <= maxSize / 3;
+    pixels = static_cast<size_t>(width) * height;
+    return true;
 }
 
 }
@@ -44,6 +44,9 @@ PinnedBuffer::~PinnedBuffer() {
 FrameSlot::~FrameSlot() {
     // Submission may fail before the completion event is recorded.
     if (stream) checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(cleanup)");
+    for (cudaEvent_t event : kernelEvents) {
+        if (event) checkCuda(cudaEventDestroy(event), "cudaEventDestroy(kernel)");
+    }
     if (complete) checkCuda(cudaEventDestroy(complete), "cudaEventDestroy");
     if (stream) checkCuda(cudaStreamDestroy(stream), "cudaStreamDestroy");
 }
@@ -55,16 +58,17 @@ bool inspectImage(const std::string &path, size_t &pixelCount) {
         return false;
     }
     // BMP headers use a negative height for top-down images.
-    if (h < 0 && h != std::numeric_limits<int>::min()) h = -h;
+    if (h < 0 && h >= -maxHeight) h = -h;
     if (!imagePixelCount(w, h, pixelCount)) {
-        fprintf(stderr, "invalid or unsupported image dimensions: %s (%dx%d)\n", path.c_str(), w, h);
+        fprintf(stderr, "invalid image dimensions: %s (%dx%d; maximum %dx%d)\n",
+                path.c_str(), w, h, maxWidth, maxHeight);
         return false;
     }
     return true;
 }
 
 bool initializeSlot(FrameSlot &slot, size_t maxPixels) {
-    if (slot.stream || maxPixels == 0 || maxPixels > std::numeric_limits<size_t>::max() / 3) {
+    if (slot.stream || maxPixels == 0 || maxPixels > static_cast<size_t>(maxWidth) * maxHeight) {
         fprintf(stderr, "cannot initialize slot: already initialized or invalid capacity\n");
         return false;
     }
@@ -81,6 +85,9 @@ bool initializeSlot(FrameSlot &slot, size_t maxPixels) {
         !checkCuda(cudaMallocHost(&slot.h_mask.data, maxPixels), "cudaMallocHost(h_mask)") ||
         !checkCuda(cudaMallocHost(&slot.h_overlay.data, rgbSize), "cudaMallocHost(h_overlay)")) {
         return false;
+    }
+    for (cudaEvent_t &event : slot.kernelEvents) {
+        if (!checkCuda(cudaEventCreate(&event), "cudaEventCreate(kernel)")) return false;
     }
     slot.capacityPixels = maxPixels;
     return true;
@@ -128,25 +135,34 @@ ImageResult submitImage(FrameSlot &slot, const std::string &inPath,
     int blocksY = (h + threadsPerBlock.y - 1) / threadsPerBlock.y;
     dim3 blocks(blocksX, blocksY);
 
+    // Five boundaries measure the four kernels without including memory transfers.
+    if (!checkCuda(cudaEventRecord(slot.kernelEvents[0], slot.stream), "cudaEventRecord(kernel start)")) {
+        return ProcessingFailed;
+    }
+
     rgbToGrayscale<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_img.data, slot.d_gray.data, w, h);
-    if (!checkCuda(cudaGetLastError(), "rgbToGrayscale launch")) {
+    if (!checkCuda(cudaGetLastError(), "rgbToGrayscale launch") ||
+        !checkCuda(cudaEventRecord(slot.kernelEvents[1], slot.stream), "cudaEventRecord(grayscale)")) {
         return ProcessingFailed;
     }
 
     gaussianBlur<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_gray.data, slot.d_blur.data, w, h);
-    if (!checkCuda(cudaGetLastError(), "gaussianBlur launch")) {
+    if (!checkCuda(cudaGetLastError(), "gaussianBlur launch") ||
+        !checkCuda(cudaEventRecord(slot.kernelEvents[2], slot.stream), "cudaEventRecord(gaussian)")) {
         return ProcessingFailed;
     }
 
     edgeDetection<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_blur.data, slot.d_edge.data, w, h);
-    if (!checkCuda(cudaGetLastError(), "edgeDetection launch")) {
+    if (!checkCuda(cudaGetLastError(), "edgeDetection launch") ||
+        !checkCuda(cudaEventRecord(slot.kernelEvents[3], slot.stream), "cudaEventRecord(edges)")) {
         return ProcessingFailed;
     }
 
     thresholdAndOverlay<<<blocks, threadsPerBlock, 0, slot.stream>>>(slot.d_img.data, slot.d_edge.data,
                                                                   slot.d_mask.data, slot.d_overlay.data,
                                                                   w, h);
-    if (!checkCuda(cudaGetLastError(), "thresholdAndOverlay launch")) {
+    if (!checkCuda(cudaGetLastError(), "thresholdAndOverlay launch") ||
+        !checkCuda(cudaEventRecord(slot.kernelEvents[4], slot.stream), "cudaEventRecord(threshold/overlay)")) {
         return ProcessingFailed;
     }
 
@@ -174,6 +190,14 @@ bool finishImage(FrameSlot &slot) {
         return false;
     }
 
+    float kernelMs[4];
+    for (int i = 0; i < 4; ++i) {
+        if (!checkCuda(cudaEventElapsedTime(&kernelMs[i], slot.kernelEvents[i], slot.kernelEvents[i + 1]),
+                       "cudaEventElapsedTime")) {
+            return false;
+        }
+    }
+
     if (!stbi_write_bmp(slot.overlayPath.c_str(), slot.width, slot.height, 3, slot.h_overlay.data)) {
         fprintf(stderr, "write failed: %s\n", slot.overlayPath.c_str());
         return false;
@@ -185,6 +209,8 @@ bool finishImage(FrameSlot &slot) {
         return false;
     }
     printf("Wrote %s\n", slot.maskPath.c_str());
+    printf("Kernel times for %s (ms): grayscale=%.3f, gaussian=%.3f, edges=%.3f, threshold/overlay=%.3f\n",
+           slot.inputPath.c_str(), kernelMs[0], kernelMs[1], kernelMs[2], kernelMs[3]);
     slot.pending = false;
     return true;
 }
