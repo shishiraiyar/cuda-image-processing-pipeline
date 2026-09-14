@@ -4,6 +4,8 @@ Processes images with GPU grayscale conversion, Gaussian blur, Laplacian edge
 detection, and a red edge overlay. The threshold is a fixed constant of `32` in
 `threshold.cu`.
 
+See the [design overview](docs/DESIGN.md) for the pipeline and measured results.
+
 Build with an installed CUDA toolchain (and a supported host compiler):
 
 ```powershell
